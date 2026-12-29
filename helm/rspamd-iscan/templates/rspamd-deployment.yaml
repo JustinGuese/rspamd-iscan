@@ -21,6 +21,22 @@ spec:
         checksum/config: {{ include (print $.Template.BasePath "/rspamd-configmap.yaml") . | sha256sum }}
     spec:
       containers:
+{{- if .Values.rspamd.resolver.enabled }}
+        - name: unbound
+          image: {{ .Values.rspamd.resolver.image }}
+          imagePullPolicy: IfNotPresent
+          volumeMounts:
+            - name: rspamd-config
+              mountPath: /etc/unbound/custom.conf.d/cluster.conf
+              subPath: unbound.conf
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 300m
+              memory: 128Mi
+{{- end }}
         - name: rspamd
           image: {{ .Values.rspamd.image }}
           imagePullPolicy: IfNotPresent
@@ -37,19 +53,56 @@ spec:
               mountPath: /etc/rspamd/override.d/redis.conf
               subPath: redis.conf
             - name: rspamd-config
+              mountPath: /etc/rspamd/local.d/greylist.conf
+              subPath: greylist.conf
+            - name: rspamd-config
+              mountPath: /etc/rspamd/local.d/url_suspect.conf
+              subPath: url_suspect.conf
+{{- if .Values.rspamd.resolver.enabled }}
+            - name: rspamd-config
+              mountPath: /etc/rspamd/local.d/options.inc
+              subPath: options.inc
+{{- end }}
+            - name: rspamd-config
               mountPath: /etc/rspamd/local.d/classifier-bayes.conf
               subPath: classifier-bayes.conf
-{{- if .Values.rspamd.senderBlocklist.enabled }}
+{{- if .Values.rspamd.coldPitch.enabled }}
+            - name: rspamd-config
+              mountPath: /etc/rspamd/local.d/regexp.conf
+              subPath: regexp.conf
+            - name: rspamd-config
+              mountPath: /etc/rspamd/local.d/composites.conf
+              subPath: composites.conf
+            - name: rspamd-config
+              mountPath: /etc/rspamd/local.d/groups.conf
+              subPath: groups.conf
+{{- end }}
+{{- if or .Values.rspamd.senderBlocklist.enabled .Values.rspamd.senderAllowlist.enabled .Values.rspamd.knownSenders.enabled }}
             - name: rspamd-config
               mountPath: /etc/rspamd/local.d/multimap.conf
               subPath: multimap.conf
+{{- end }}
+{{- if .Values.rspamd.senderBlocklist.enabled }}
             - name: rspamd-config
               mountPath: /etc/rspamd/local.d/spam_domains.map
               subPath: spam_domains.map
 {{- end }}
+{{- if .Values.rspamd.senderAllowlist.enabled }}
+            - name: rspamd-config
+              mountPath: /etc/rspamd/local.d/ham_domains.map
+              subPath: ham_domains.map
+{{- end }}
             - name: rspamd-credentials
               mountPath: /etc/rspamd/override.d/worker-controller.inc
               subPath: worker-controller.inc
+          # Compiling the rule cache takes minutes on old CPUs; without this the
+          # liveness probe kills the pod halfway through.
+          startupProbe:
+            httpGet:
+              path: /ping
+              port: controller
+            periodSeconds: 10
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /ping

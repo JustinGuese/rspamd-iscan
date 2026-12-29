@@ -3,6 +3,10 @@
 redis:
   enabled: true
   image: redis:7-alpine
+  # Keeps the Bayes corpus across restarts. Leave on.
+  persistence:
+    enabled: true
+    size: 1Gi
   resources:
     requests:
       cpu: 50m
@@ -12,7 +16,22 @@ redis:
       memory: 128Mi
 
 rspamd:
-  image: rspamd/rspamd:latest
+  # PINNED, and do not move this to :latest or to 4.x without re-testing MIME parsing.
+  # rspamd 4.x (4.0.1-git and 4.1.5 both verified) extracts ZERO child parts from any
+  # multipart message on x86-64-v1 CPUs: MIME_TRACE reports [0:+] instead of
+  # [0:+, 1:+, 2:~], MIME_MA_MISSING_TEXT/HTML fire on every multipart mail (+3.0 of
+  # pure noise), and no body text ever reaches Bayes/URL/HTML checks - so the
+  # classifier only ever sees headers for the majority of real email. 3.14.3 is the
+  # newest tag that parses correctly. Verify after any bump with:
+  #   rspamc symbols < multipart.eml | grep MIME_TRACE   # must list 3 parts
+  image: rspamd/rspamd:3.14.3
+  # Recursive resolver sidecar. Spamhaus and others refuse queries that arrive through
+  # public resolvers (they answer 127.255.255.254), which silently disables those lists.
+  resolver:
+    enabled: true
+    image: klutchell/unbound:1.26.3
+    # Cluster DNS service IP, so in-cluster names (redis) still resolve.
+    clusterDns: "10.43.0.10"
   # Points to the in-cluster Redis service by default.
   # Override when redis.enabled=false.
   redisServer: "spamfilter-redis:6379"
@@ -24,6 +43,32 @@ rspamd:
   bayes:
     minLearns: 30
     minTokens: 5
+    # Keep the corpus fed and, more importantly, balanced. An unbalanced corpus is
+    # a silent failure: with ~10x more ham than spam learns every message classifies
+    # at ~50% and BAYES_* contributes ~0 score (or no symbol at all), so spam that
+    # only Bayes can catch lands in the inbox looking like the filter is "off".
+    autolearn:
+      enabled: true
+      spamThreshold: 6.0
+      # Deliberately below 0: well-authenticated cold outreach usually lands near
+      # -0.5 (ARC/DKIM/SPF/DMARC bonuses), and learning that as ham is how the
+      # corpus gets poisoned in the first place.
+      hamThreshold: -1.0
+      checkBalance: true
+      minBalance: 0.9
+  # Phrase rules for unsolicited pitches (SEO, web design, launch/directory offers,
+  # guest posts, paid awards), extra weight when sent from a free mail account.
+  # English and German. See files/cold-pitch/.
+  coldPitch:
+    enabled: false
+    # Domains you send from. Replies to your own mail get a bonus (In-Reply-To).
+    ownDomains: []
+  # Negative score for addresses the user has written to, read from a Redis hash
+  # (field = lower-case address). Only for mail that passes DMARC.
+  knownSenders:
+    enabled: false
+    redisKey: known_senders
+    score: -4.0
   # Manually curated sender-domain blocklist. A matching From-domain adds `score`
   # (default pushes over the spam threshold -> filed to Junk; not a hard reject).
   # NEVER add freemail domains (gmail.com/outlook.com/hotmail.com) - blocks legit mail.
@@ -31,6 +76,18 @@ rspamd:
   senderBlocklist:
     enabled: true
     score: 7.0
+    domains: []
+  # Counterweight to the blocklist: domains the user actually corresponds with.
+  # Worth having once spamThreshold drops below ~6, because legitimate business mail
+  # picks up real penalties it cannot control - the common one is a sender whose
+  # security gateway rewrites links (Proofpoint urldefense), which trips PHISHING.
+  senderAllowlist:
+    enabled: false
+    # Negative, and deliberately not large enough to whitelist on its own.
+    score: -4.0
+    # The From header is spoofable, so only credit mail that authenticated as the
+    # domain it claims. Without this the allowlist is a spammer's free pass.
+    requireSymbols: "DMARC_POLICY_ALLOW"
     domains: []
   resources:
     requests:

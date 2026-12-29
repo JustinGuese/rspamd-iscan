@@ -1,4 +1,24 @@
 {{- if .Values.redis.enabled }}
+{{- if .Values.redis.persistence.enabled }}
+# Redis holds the whole Bayes corpus. Without a volume every pod restart silently
+# wipes it and rspamd stops adding any BAYES_* score, with no error anywhere.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: spamfilter-redis-data
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/name: spamfilter-redis
+    app.kubernetes.io/part-of: spamfilter-stack
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: {{ .Values.redis.persistence.size }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,6 +29,8 @@ metadata:
     app.kubernetes.io/part-of: spamfilter-stack
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: spamfilter-redis
@@ -22,11 +44,23 @@ spec:
         - name: redis
           image: {{ .Values.redis.image }}
           imagePullPolicy: IfNotPresent
+{{- if .Values.redis.persistence.enabled }}
+          args: ["--appendonly", "yes"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+{{- end }}
           ports:
             - name: redis
               containerPort: 6379
           resources:
             {{- toYaml .Values.redis.resources | nindent 12 }}
+{{- if .Values.redis.persistence.enabled }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: spamfilter-redis-data
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

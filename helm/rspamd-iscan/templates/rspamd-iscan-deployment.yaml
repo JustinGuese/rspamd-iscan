@@ -16,6 +16,11 @@ spec:
       labels:
         app.kubernetes.io/name: spamfilter-rspamd-iscan
         app.kubernetes.io/part-of: spamfilter-stack
+      annotations:
+        # iscan reads its TOML once at startup, so without this a values change
+        # (mailboxes, spamThreshold) renders into the Secret but the running pod
+        # keeps the old settings until someone notices and restarts it by hand.
+        checksum/config: {{ include (print $.Template.BasePath "/rspamd-credentials-secret.yaml") . | sha256sum }}
     spec:
       containers:
         - name: rspamd-iscan

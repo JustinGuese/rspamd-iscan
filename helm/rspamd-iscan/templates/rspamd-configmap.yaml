@@ -13,23 +13,141 @@ data:
     db = 0;
   # Bayes tuning. Upstream defaults (min_learns=200) keep Bayes OFF until 200 spam
   # have been learned; lowered here so it activates with a small corpus.
+  # Greylisting defers mail at SMTP time. Here mail is already delivered, and a
+  # greylisted re-check reports score 0, which silently passes it as clean.
+  greylist.conf: |
+    enabled = false;
+  # This check scores high enough to junk a mail on its own, and it fires on plain
+  # speech in call transcripts ("... Dental Clinic. com ...").
+  url_suspect.conf: |
+    checks {
+      obfuscated_text {
+        enabled = false;
+      }
+    }
+{{- if .Values.rspamd.resolver.enabled }}
+  options.inc: |
+    dns {
+      nameserver = ["127.0.0.1:53"];
+    }
+  unbound.conf: |
+    server:
+      private-domain: "cluster.local"
+      domain-insecure: "cluster.local"
+    forward-zone:
+      name: "cluster.local"
+      forward-addr: {{ .Values.rspamd.resolver.clusterDns }}
+{{- end }}
   classifier-bayes.conf: |
     min_learns = {{ .Values.rspamd.bayes.minLearns }};
     min_tokens = {{ .Values.rspamd.bayes.minTokens }};
-{{- if .Values.rspamd.senderBlocklist.enabled }}
-  # Curated sender-domain blocklist: matching From-domain adds `score` -> filed to Junk.
+{{- if .Values.rspamd.bayes.autolearn.enabled }}
+    # checkBalance is the important one: a corpus that drifts to ~10x more ham than
+    # spam learns flattens every probability to ~50% and the classifier stops
+    # contributing any score at all. It refuses to learn the over-represented class.
+    autolearn {
+      spam_threshold = {{ .Values.rspamd.bayes.autolearn.spamThreshold }};
+      ham_threshold = {{ .Values.rspamd.bayes.autolearn.hamThreshold }};
+      check_balance = {{ .Values.rspamd.bayes.autolearn.checkBalance }};
+      min_balance = {{ .Values.rspamd.bayes.autolearn.minBalance }};
+    }
+{{- end }}
+{{- if .Values.rspamd.coldPitch.enabled }}
+  regexp.conf: |
+{{ .Files.Get "files/cold-pitch/regexp.conf" | indent 4 }}
+{{- if .Values.rspamd.coldPitch.ownDomains }}
+{{- $quoted := list }}
+{{- range .Values.rspamd.coldPitch.ownDomains }}
+{{- $quoted = append $quoted (regexQuoteMeta .) }}
+{{- end }}
+    # A reply to mail sent from one of these domains: a customer or lead, even when
+    # it quotes wording that reads like a pitch.
+    REPLY_TO_OWN_MAIL {
+      re = 'In-Reply-To=/@(?:{{ join "|" $quoted }})>/i{header}';
+      score = -4.0;
+      description = "Reply to our own mail";
+    }
+    # Only a marker; see OWN_MAIL_FLAGGED in composites.conf.
+    OWN_DOMAIN_FROM {
+      re = 'From=/@(?:{{ join "|" $quoted }})>?\s*$/i{header}';
+      score = 0.01;
+      description = "From one of our own domains";
+    }
+{{- end }}
+  composites.conf: |
+{{ .Files.Get "files/cold-pitch/composites.conf" | indent 4 }}
+{{- if .Values.rspamd.coldPitch.ownDomains }}
+    # The mail host marks some of our own automated mail (form notifications, reports)
+    # as spam, and SPAM_FLAG alone reaches the junk threshold. This softens it,
+    # only for authenticated mail; content rules and Bayes still apply.
+    OWN_MAIL_FLAGGED {
+      expression = "OWN_DOMAIN_FROM & DMARC_POLICY_ALLOW & SPAM_FLAG";
+      score = -2.0;
+      policy = "leave";
+      description = "Own authenticated mail that the mail host flagged";
+    }
+{{- end }}
+  groups.conf: |
+{{ .Files.Get "files/cold-pitch/groups.conf" | indent 4 }}
+{{- end }}
+{{- if or .Values.rspamd.senderBlocklist.enabled .Values.rspamd.senderAllowlist.enabled .Values.rspamd.knownSenders.enabled }}
+  # Matched on the From header, not the envelope: mail sent through a mailing service
+  # has a bounce address there, so a sender map never matched it.
   multimap.conf: |
+{{- if .Values.rspamd.knownSenders.enabled }}
+    # Addresses the user has written to. The list lives in Redis (a hash), filled by
+    # whatever syncs the Sent folder, so no contact list ends up in Git or a ConfigMap.
+    KNOWN_SENDER {
+      type = "selector";
+      selector = "from('mime'):addr.lower";
+      map = "redis://{{ .Values.rspamd.knownSenders.redisKey }}";
+      symbol = "KNOWN_SENDER";
+      score = {{ .Values.rspamd.knownSenders.score }};
+      require_symbols = "DMARC_POLICY_ALLOW";
+      description = "Someone the user has written to";
+    }
+{{- end }}
+{{- if .Values.rspamd.senderBlocklist.enabled }}
+    # Curated sender-domain blocklist: matching From-domain adds `score` -> filed to Junk.
     SENDER_DOMAIN_BLOCKLIST {
-      type = "from";
+      type = "header";
+      header = "From";
       filter = "email:domain";
       map = "/etc/rspamd/local.d/spam_domains.map";
       symbol = "SENDER_DOMAIN_BLOCKLIST";
       score = {{ .Values.rspamd.senderBlocklist.score }};
       description = "Manually curated spam sender domains";
     }
+{{- end }}
+{{- if .Values.rspamd.senderAllowlist.enabled }}
+    # People actually corresponded with. Negative score, so it offsets false
+    # positives rather than hard-whitelisting. requireSymbols matters: the From
+    # header is trivially spoofable, so the bonus only applies to mail that
+    # actually authenticated as that domain.
+    SENDER_DOMAIN_ALLOWLIST {
+      type = "header";
+      header = "From";
+      filter = "email:domain";
+      map = "/etc/rspamd/local.d/ham_domains.map";
+      symbol = "SENDER_DOMAIN_ALLOWLIST";
+      score = {{ .Values.rspamd.senderAllowlist.score }};
+      require_symbols = "{{ .Values.rspamd.senderAllowlist.requireSymbols }}";
+      description = "Domains the user actively corresponds with";
+    }
+{{- end }}
+{{- end }}
+{{- if .Values.rspamd.senderBlocklist.enabled }}
   spam_domains.map: |
     # Curated spam sender domains, one per line. NEVER add freemail (gmail/outlook/hotmail).
     {{- range .Values.rspamd.senderBlocklist.domains }}
+    {{ . }}
+    {{- end }}
+{{- end }}
+{{- if .Values.rspamd.senderAllowlist.enabled }}
+  ham_domains.map: |
+    # Domains corresponded with. NEVER add freemail - it would whitelist the
+    # gmail/outlook cold outreach that this filter exists to catch.
+    {{- range .Values.rspamd.senderAllowlist.domains }}
     {{ . }}
     {{- end }}
 {{- end }}
